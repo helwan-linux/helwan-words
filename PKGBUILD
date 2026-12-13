@@ -1,7 +1,7 @@
 # Maintainer: Saeed Badreldin [helwanlinux@gmail.com](mailto:helwanlinux@gmail.com)
 
 pkgname=hel-words
-pkgver=1.0.0
+pkgver=1.1.0
 pkgrel=1
 
 pkgdesc="Multilingual word guessing game for Helwan Linux"

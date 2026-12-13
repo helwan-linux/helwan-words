@@ -27,7 +27,7 @@ static inline void show_about_dialog(GtkWindow *parent)
 
     gtk_about_dialog_set_version(
         GTK_ABOUT_DIALOG(dialog),
-        "1.0"
+        "1.1"
     );
 
     gtk_about_dialog_set_comments(

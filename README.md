@@ -8,6 +8,20 @@ The game supports multiple languages and provides a clean GTK3 desktop experienc
 
 ---
 
+## What's new in 1.1
+
+* 🎨 Brand-new look: dusk-on-the-Nile theme, animated scene with a penguin on an ice floe that cracks and melts with every mistake (and breaks if you lose)
+* ❤️ Hearts show the attempts that are left
+* ⌨️ Type letters on your physical keyboard; Enter / Space jumps to the next word
+* 💡 Hints (4 pts) that reveal one letter per word
+* 🔥 Streak bonuses, flawless-word bonus and saved personal records
+* 🌍 Fully localized interface (Arabic, English, Spanish)
+* ✅ Fixed words that could never be solved: Arabic hamza / ta marbuta / alef maksura and Spanish accents now match their base letters
+* 🔀 No repeated words until the whole list has been played; duplicate words removed
+* 🧵 No more frozen window when a word is solved
+
+---
+
 ## Features
 
 * 🌍 Multilingual word guessing game

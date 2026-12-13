@@ -2,1201 +2,1001 @@
 #include "ui.h"
 #include "help.h"
 #include "about.h"
+#include "i18n.h"
+#include "scene.h"
+
+#include <gdk/gdkkeysyms.h>
 
 #define DATA_DIR "/usr/share/helwan-words/data"
-
 #define INSTALLED_ICON_PATH \
     "/usr/share/icons/hicolor/512x512/apps/helwan-words.png"
+#define LOCAL_ICON_PATH "data/icons/helwan-words.png"
+#define INSTALLED_LOGO_PATH "/usr/share/helwan-words/helwan-words-logo.png"
+#define LOCAL_LOGO_PATH "data/icons/helwan-words-logo.png"
+#define INSTALLED_CSS_PATH "/usr/share/helwan-words/helwan-words.css"
+#define LOCAL_CSS_PATH "resources/helwan-words.css"
 
-#define LOCAL_ICON_PATH \
-    "data/icons/helwan-words.png"
+#define WIN_DELAY_MS 1800
+#define FRESH_MS 480
 
-#define INSTALLED_CSS_PATH \
-    "/usr/share/helwan-words/helwan-words.css"
+typedef enum {
+    EV_NEW_ROUND, EV_HIT, EV_MISS, EV_REPEAT, EV_WIN, EV_LOSE,
+    EV_HINT, EV_BUY, EV_NO_POINTS, EV_REFRESH
+} UiEvent;
 
-#define LOCAL_CSS_PATH \
-    "resources/helwan-words.css"
+typedef struct {
+    GtkWidget *window;
+    GtkWidget *lang_buttons[3];
+    GtkWidget *scene;
+    GtkWidget *tiles_box;
+    GtkWidget *status_label;
+    GtkWidget *keyboard;
+    GtkWidget *title_label;
 
-static const gchar *english_letters =
-"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    GtkWidget *chip_caption[4];
+    GtkWidget *chip_value[4];
 
-static const gchar *spanish_letters =
-"ABCDEFGHIJKLMNÑOPQRSTUVWXYZ";
+    GtkWidget *hint_button;
+    GtkWidget *buy_button;
+    GtkWidget *new_button;
+    GtkWidget *next_button;
+    GtkWidget *help_button;
+    GtkWidget *about_button;
 
-static const gchar *arabic_letters[] = {
-"ا", "ب", "ت", "ث", "ج", "ح", "خ",
-"د", "ذ", "ر", "ز", "س", "ش", "ص",
-"ض", "ط", "ظ", "ع", "غ", "ف", "ق",
-"ك", "ل", "م", "ن", "ه", "و", "ي"
-};
+    GPtrArray *tiles;        /* GtkLabel* per character   */
+    GArray *shown;           /* guint8: tile already shown */
+    GHashTable *keys;        /* gunichar -> GtkButton*    */
+
+    guint advance_id;
+    guint fresh_id;
+
+    guint saved_best_score;
+    guint saved_best_streak;
+    gboolean building;
+
+    Game *game;
+    GameLanguage language;
+} AppUI;
+
+static const gchar *english_letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+static const gchar *spanish_letters = "ABCDEFGHIJKLMNÑOPQRSTUVWXYZ";
+static const gchar *arabic_letters =
+    "ابتثجحخدذرزسشصضطظعغفقكلمنهوي";
+
+static void refresh(AppUI *ui, UiEvent ev);
+static void start_round(AppUI *ui);
+
+/* ------------------------------------------------------------------ */
+/* Resources                                                           */
+/* ------------------------------------------------------------------ */
+
+static const gchar *pick_path(const gchar *local, const gchar *installed)
+{
+    if (g_file_test(local, G_FILE_TEST_IS_REGULAR))
+        return local;
+
+    if (g_file_test(installed, G_FILE_TEST_IS_REGULAR))
+        return installed;
+
+    return NULL;
+}
 
 static void load_css(void)
 {
-    GtkCssProvider *provider =
-        gtk_css_provider_new();
+    const gchar *path = pick_path(LOCAL_CSS_PATH, INSTALLED_CSS_PATH);
 
+    if (!path) {
+        g_warning("Could not find Helwan Words CSS file.");
+        return;
+    }
+
+    GtkCssProvider *provider = gtk_css_provider_new();
     GError *error = NULL;
 
-    if (g_file_test(
-            LOCAL_CSS_PATH,
-            G_FILE_TEST_IS_REGULAR)) {
-
-        gtk_css_provider_load_from_path(
-            provider,
-            LOCAL_CSS_PATH,
-            &error
-        );
-
-    } else if (g_file_test(
-                   INSTALLED_CSS_PATH,
-                   G_FILE_TEST_IS_REGULAR)) {
-
-        gtk_css_provider_load_from_path(
-            provider,
-            INSTALLED_CSS_PATH,
-            &error
-        );
-
-    } else {
-
-        g_warning(
-            "Could not find Helwan Words CSS file."
-        );
-
-        g_object_unref(provider);
-        return;
-    }
+    gtk_css_provider_load_from_path(provider, path, &error);
 
     if (error) {
-
-        g_warning(
-            "Could not load CSS: %s",
-            error->message
-        );
-
+        g_warning("Could not load CSS: %s", error->message);
         g_error_free(error);
-
-        g_object_unref(provider);
-        return;
-    }
-
-    GdkScreen *screen =
-        gdk_screen_get_default();
-
-    if (screen) {
-
+    } else if (gdk_screen_get_default()) {
         gtk_style_context_add_provider_for_screen(
-            screen,
+            gdk_screen_get_default(),
             GTK_STYLE_PROVIDER(provider),
-            GTK_STYLE_PROVIDER_PRIORITY_APPLICATION
-        );
+            GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
 
     g_object_unref(provider);
 }
 
-static gchar *get_word_file(
-    GameLanguage language)
+static gchar *get_word_file(GameLanguage language)
 {
-    const gchar *filename = NULL;
+    const gchar *filename =
+        language == GAME_LANG_AR ? "ar.txt" :
+        language == GAME_LANG_ES ? "es.txt" : "en.txt";
 
-    switch (language) {
+    gchar *installed = g_build_filename(DATA_DIR, filename, NULL);
+    gchar *local = g_build_filename("data", filename, NULL);
 
-    case GAME_LANG_AR:
-        filename = "ar.txt";
-        break;
-
-    case GAME_LANG_EN:
-        filename = "en.txt";
-        break;
-
-    case GAME_LANG_ES:
-        filename = "es.txt";
-        break;
-
-    default:
-        return NULL;
+    /* Prefer the source tree when running from it. */
+    if (g_file_test(local, G_FILE_TEST_IS_REGULAR)) {
+        g_free(installed);
+        return local;
     }
 
-    gchar *installed_path =
-        g_build_filename(
-            DATA_DIR,
-            filename,
-            NULL
-        );
-
-    if (g_file_test(
-            installed_path,
-            G_FILE_TEST_IS_REGULAR)) {
-
-        return installed_path;
-    }
-
-    g_free(installed_path);
-
-    /*
-     * Fallback for running directly from
-     * the source directory.
-     */
-    return g_build_filename(
-        "data",
-        filename,
-        NULL
-    );
+    g_free(local);
+    return installed;
 }
 
-static void set_window_icon(
-    AppUI *ui)
+/* ------------------------------------------------------------------ */
+/* Saved records                                                       */
+/* ------------------------------------------------------------------ */
+
+static gchar *stats_path(void)
 {
-    GError *error = NULL;
+    return g_build_filename(g_get_user_data_dir(), "helwan-words",
+                            "stats.ini", NULL);
+}
 
-    if (g_file_test(
-            LOCAL_ICON_PATH,
-            G_FILE_TEST_IS_REGULAR)) {
+static void load_stats(AppUI *ui)
+{
+    gchar *path = stats_path();
+    GKeyFile *kf = g_key_file_new();
 
-        gtk_window_set_icon_from_file(
-            GTK_WINDOW(ui->window),
-            LOCAL_ICON_PATH,
-            &error
-        );
-
-    } else if (g_file_test(
-                   INSTALLED_ICON_PATH,
-                   G_FILE_TEST_IS_REGULAR)) {
-
-        gtk_window_set_icon_from_file(
-            GTK_WINDOW(ui->window),
-            INSTALLED_ICON_PATH,
-            &error
-        );
-
-    } else {
-
-        g_warning(
-            "Could not find Helwan Words icon."
-        );
-
-        return;
+    if (g_key_file_load_from_file(kf, path, G_KEY_FILE_NONE, NULL)) {
+        ui->saved_best_score =
+            g_key_file_get_integer(kf, "records", "best_score", NULL);
+        ui->saved_best_streak =
+            g_key_file_get_integer(kf, "records", "best_streak", NULL);
     }
 
-    if (error) {
+    g_key_file_free(kf);
+    g_free(path);
+}
 
-        g_warning(
-            "Could not set window icon: %s",
-            error->message
-        );
+static void save_stats(AppUI *ui)
+{
+    gchar *path = stats_path();
+    gchar *dir = g_path_get_dirname(path);
+    GKeyFile *kf = g_key_file_new();
 
-        g_error_free(error);
+    g_key_file_set_integer(kf, "records", "best_score",
+                           (gint)ui->saved_best_score);
+    g_key_file_set_integer(kf, "records", "best_streak",
+                           (gint)ui->saved_best_streak);
+
+    g_mkdir_with_parents(dir, 0700);
+    g_key_file_save_to_file(kf, path, NULL);
+
+    g_key_file_free(kf);
+    g_free(dir);
+    g_free(path);
+}
+
+static void update_records(AppUI *ui)
+{
+    if (!ui->game)
+        return;
+
+    gboolean changed = FALSE;
+
+    if (ui->game->best_score > ui->saved_best_score) {
+        ui->saved_best_score = ui->game->best_score;
+        changed = TRUE;
+    }
+
+    if (ui->game->best_streak > ui->saved_best_streak) {
+        ui->saved_best_streak = ui->game->best_streak;
+        changed = TRUE;
+    }
+
+    if (changed)
+        save_stats(ui);
+}
+
+/* ------------------------------------------------------------------ */
+/* Helpers                                                             */
+/* ------------------------------------------------------------------ */
+
+static const Strings *T(AppUI *ui)
+{
+    return strings_for(ui->language);
+}
+
+static void set_class(GtkWidget *w, const gchar *cls, gboolean on)
+{
+    GtkStyleContext *ctx = gtk_widget_get_style_context(w);
+
+    if (on)
+        gtk_style_context_add_class(ctx, cls);
+    else
+        gtk_style_context_remove_class(ctx, cls);
+}
+
+static void set_status(AppUI *ui, const gchar *text, const gchar *cls)
+{
+    static const gchar *all[] = {
+        "status-info", "status-ok", "status-bad",
+        "status-win", "status-lose"
+    };
+
+    for (guint i = 0; i < G_N_ELEMENTS(all); i++)
+        set_class(ui->status_label, all[i], FALSE);
+
+    set_class(ui->status_label, cls, TRUE);
+    gtk_label_set_text(GTK_LABEL(ui->status_label), text);
+}
+
+static void cancel_timers(AppUI *ui)
+{
+    if (ui->advance_id) {
+        g_source_remove(ui->advance_id);
+        ui->advance_id = 0;
+    }
+
+    if (ui->fresh_id) {
+        g_source_remove(ui->fresh_id);
+        ui->fresh_id = 0;
     }
 }
 
-static void set_language_direction(
-    AppUI *ui)
+/* ------------------------------------------------------------------ */
+/* Word tiles                                                          */
+/* ------------------------------------------------------------------ */
+
+static void build_tiles(AppUI *ui)
 {
-    if (ui->language == GAME_LANG_AR) {
+    GList *kids = gtk_container_get_children(GTK_CONTAINER(ui->tiles_box));
 
-        gtk_widget_set_direction(
-            ui->window,
-            GTK_TEXT_DIR_RTL
-        );
+    for (GList *i = kids; i; i = i->next)
+        gtk_widget_destroy(GTK_WIDGET(i->data));
 
-    } else {
+    g_list_free(kids);
+    g_ptr_array_set_size(ui->tiles, 0);
+    g_array_set_size(ui->shown, 0);
 
-        gtk_widget_set_direction(
-            ui->window,
-            GTK_TEXT_DIR_LTR
-        );
+    guint n = game_get_word_length(ui->game);
+
+    set_class(ui->tiles_box, "small", n > 10);
+
+    for (guint i = 0; i < n; i++) {
+        GtkWidget *tile = gtk_label_new("");
+        guint8 zero = 0;
+
+        gtk_style_context_add_class(
+            gtk_widget_get_style_context(tile), "tile");
+        gtk_box_pack_start(GTK_BOX(ui->tiles_box), tile, FALSE, FALSE, 0);
+        gtk_widget_show(tile);
+
+        g_ptr_array_add(ui->tiles, tile);
+        g_array_append_val(ui->shown, zero);
     }
 }
 
-static void update_ui(AppUI *ui);
-static void create_letter_buttons(AppUI *ui);
-
-static void on_letter_clicked(
-    GtkButton *button,
-    gpointer user_data)
+static gboolean fresh_timeout(gpointer data)
 {
-    AppUI *ui = user_data;
+    AppUI *ui = data;
 
-    const gchar *letter =
-        gtk_button_get_label(button);
+    ui->fresh_id = 0;
 
-    if (!letter ||
-        !*letter ||
-        !ui->game)
+    for (guint i = 0; i < ui->tiles->len; i++)
+        set_class(g_ptr_array_index(ui->tiles, i), "fresh", FALSE);
+
+    return G_SOURCE_REMOVE;
+}
+
+static void show_char(AppUI *ui, GtkWidget *tile, guint i)
+{
+    const gchar *c = game_get_char_at(ui->game, i);
+    gchar *text = ui->language == GAME_LANG_AR ? g_strdup(c)
+                                               : g_utf8_strup(c, -1);
+
+    gtk_label_set_text(GTK_LABEL(tile), text);
+    g_free(text);
+}
+
+static void update_tiles(AppUI *ui, gboolean animate)
+{
+    gboolean lost = game_get_state(ui->game) == GAME_LOST;
+    gboolean won = game_get_state(ui->game) == GAME_WON;
+    gboolean any_fresh = FALSE;
+
+    for (guint i = 0; i < ui->tiles->len; i++) {
+        GtkWidget *tile = g_ptr_array_index(ui->tiles, i);
+        guint8 *shown = &g_array_index(ui->shown, guint8, i);
+        gboolean revealed = game_is_revealed(ui->game, i);
+
+        if (revealed && !*shown) {
+            show_char(ui, tile, i);
+            *shown = 1;
+            set_class(tile, "filled", TRUE);
+
+            if (animate) {
+                set_class(tile, "fresh", TRUE);
+                any_fresh = TRUE;
+            }
+        } else if (!revealed && lost && !*shown) {
+            show_char(ui, tile, i);
+            set_class(tile, "missed", TRUE);
+            *shown = 1;
+        }
+
+        set_class(tile, "won", won);
+    }
+
+    if (any_fresh) {
+        if (ui->fresh_id)
+            g_source_remove(ui->fresh_id);
+
+        ui->fresh_id = g_timeout_add(FRESH_MS, fresh_timeout, ui);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Keyboard                                                            */
+/* ------------------------------------------------------------------ */
+
+static void do_guess(AppUI *ui, gunichar key);
+
+static void on_letter_clicked(GtkButton *button, gpointer data)
+{
+    AppUI *ui = data;
+
+    do_guess(ui, GPOINTER_TO_UINT(
+        g_object_get_data(G_OBJECT(button), "key")));
+}
+
+static void build_keyboard(AppUI *ui)
+{
+    GList *kids = gtk_container_get_children(GTK_CONTAINER(ui->keyboard));
+
+    for (GList *i = kids; i; i = i->next)
+        gtk_widget_destroy(GTK_WIDGET(i->data));
+
+    g_list_free(kids);
+    g_hash_table_remove_all(ui->keys);
+
+    const gchar *letters =
+        ui->language == GAME_LANG_AR ? arabic_letters :
+        ui->language == GAME_LANG_ES ? spanish_letters :
+                                       english_letters;
+
+    gint cols = ui->language == GAME_LANG_AR ? 7 : 9;
+    gint pos = 0;
+
+    for (const gchar *p = letters; *p; p = g_utf8_next_char(p)) {
+        gunichar ch = g_utf8_get_char(p);
+        gchar label[8];
+
+        label[g_unichar_to_utf8(ch, label)] = '\0';
+
+        GtkWidget *button = gtk_button_new_with_label(label);
+        gunichar key = game_canonical_char(ch);
+
+        gtk_style_context_add_class(
+            gtk_widget_get_style_context(button), "key");
+        gtk_widget_set_can_focus(button, FALSE);
+        g_object_set_data(G_OBJECT(button), "key", GUINT_TO_POINTER(key));
+
+        g_signal_connect(button, "clicked",
+                         G_CALLBACK(on_letter_clicked), ui);
+
+        gtk_grid_attach(GTK_GRID(ui->keyboard), button,
+                        pos % cols, pos / cols, 1, 1);
+        gtk_widget_show(button);
+
+        g_hash_table_insert(ui->keys, GUINT_TO_POINTER(key), button);
+        pos++;
+    }
+}
+
+static void reset_keyboard(AppUI *ui)
+{
+    GHashTableIter it;
+    gpointer k, v;
+
+    g_hash_table_iter_init(&it, ui->keys);
+
+    while (g_hash_table_iter_next(&it, &k, &v)) {
+        GtkWidget *b = v;
+
+        set_class(b, "hit", FALSE);
+        set_class(b, "miss", FALSE);
+        set_class(b, "hinted", FALSE);
+        gtk_widget_set_sensitive(b, TRUE);
+    }
+}
+
+static void lock_keyboard(AppUI *ui)
+{
+    GHashTableIter it;
+    gpointer k, v;
+
+    g_hash_table_iter_init(&it, ui->keys);
+
+    while (g_hash_table_iter_next(&it, &k, &v))
+        gtk_widget_set_sensitive(GTK_WIDGET(v), FALSE);
+}
+
+/* ------------------------------------------------------------------ */
+/* Refresh                                                             */
+/* ------------------------------------------------------------------ */
+
+static void set_chip(AppUI *ui, gint i, const gchar *caption, guint value)
+{
+    gchar *text = g_strdup_printf("%u", value);
+
+    gtk_label_set_text(GTK_LABEL(ui->chip_caption[i]), caption);
+    gtk_label_set_text(GTK_LABEL(ui->chip_value[i]), text);
+    g_free(text);
+}
+
+static void apply_texts(AppUI *ui)
+{
+    const Strings *t = T(ui);
+    gchar *s;
+
+    gtk_label_set_text(GTK_LABEL(ui->title_label), t->title);
+    gtk_window_set_title(GTK_WINDOW(ui->window), t->title);
+
+    s = g_strdup_printf(t->hint_fmt, (guint)HINT_COST);
+    gtk_button_set_label(GTK_BUTTON(ui->hint_button), s);
+    g_free(s);
+
+    s = g_strdup_printf(t->buy_fmt, (guint)BUY_ATTEMPT_COST);
+    gtk_button_set_label(GTK_BUTTON(ui->buy_button), s);
+    g_free(s);
+
+    gtk_button_set_label(GTK_BUTTON(ui->new_button), t->new_game);
+    gtk_button_set_label(GTK_BUTTON(ui->next_button), t->next_word);
+    gtk_button_set_label(GTK_BUTTON(ui->help_button), t->help);
+    gtk_button_set_label(GTK_BUTTON(ui->about_button), t->about);
+}
+
+static void refresh(AppUI *ui, UiEvent ev)
+{
+    if (!ui->game)
         return;
 
-    if (!game_guess(
-            ui->game,
-            letter))
-        return;
+    const Strings *t = T(ui);
+    Game *g = ui->game;
+    GameState state = game_get_state(g);
+    gchar *msg = NULL;
+
+    update_records(ui);
+
+    set_chip(ui, 0, t->score, game_get_score(g));
+    set_chip(ui, 1, t->streak, game_get_streak(g));
+    set_chip(ui, 2, t->best, ui->saved_best_score);
+    set_chip(ui, 3, t->extra, game_get_extra_attempts(g));
+
+    update_tiles(ui, ev != EV_NEW_ROUND);
+
+    scene_set_progress(ui->scene, game_get_wrong_guesses(g),
+                       game_get_max_guesses(g));
 
     gtk_widget_set_sensitive(
-        GTK_WIDGET(button),
-        FALSE
-    );
+        ui->hint_button, game_can_hint(g));
+    gtk_widget_set_sensitive(
+        ui->buy_button,
+        state == GAME_PLAYING && game_get_score(g) >= BUY_ATTEMPT_COST);
+    gtk_widget_set_visible(ui->next_button, state == GAME_LOST);
 
-    update_ui(ui);
-
-    if (game_get_state(ui->game) ==
-        GAME_WON) {
-
-        while (gtk_events_pending())
-            gtk_main_iteration();
-
-        g_usleep(700000);
-
-        if (game_next_round(ui->game)) {
-
-            create_letter_buttons(ui);
-            update_ui(ui);
-        }
+    switch (ev) {
+    case EV_NEW_ROUND:
+    case EV_REFRESH:
+        if (state == GAME_PLAYING)
+            set_status(ui, t->ready, "status-info");
+        break;
+    case EV_HIT:
+        set_status(ui, t->hit, "status-ok");
+        break;
+    case EV_MISS:
+        set_status(ui, t->miss, "status-bad");
+        break;
+    case EV_REPEAT:
+        set_status(ui, t->repeat, "status-info");
+        break;
+    case EV_HINT:
+        set_status(ui, t->hint_used, "status-ok");
+        break;
+    case EV_BUY:
+        set_status(ui, t->bought, "status-ok");
+        break;
+    case EV_NO_POINTS:
+        set_status(ui, t->need_points, "status-bad");
+        break;
+    case EV_WIN:
+        msg = g_strdup_printf(
+            g->wrong_guesses == 0 && g->hints_used == 0
+                ? t->flawless_fmt : t->win_fmt,
+            g->last_points);
+        set_status(ui, msg, "status-win");
+        break;
+    case EV_LOSE:
+        msg = g_strdup_printf(t->lose_fmt, game_get_word(g));
+        set_status(ui, msg, "status-lose");
+        break;
     }
+
+    g_free(msg);
+
+    if (state == GAME_LOST)
+        lock_keyboard(ui);
 }
 
-static void clear_letter_buttons(
-    AppUI *ui)
+/* ------------------------------------------------------------------ */
+/* Actions                                                             */
+/* ------------------------------------------------------------------ */
+
+static gboolean advance_timeout(gpointer data)
 {
-    GList *children =
-        gtk_container_get_children(
-            GTK_CONTAINER(ui->letters_grid)
-        );
+    AppUI *ui = data;
 
-    for (GList *item = children;
-         item;
-         item = item->next) {
+    ui->advance_id = 0;
 
-        gtk_widget_destroy(
-            GTK_WIDGET(item->data)
-        );
+    if (ui->game && game_get_state(ui->game) == GAME_WON)
+        start_round(ui);
+
+    return G_SOURCE_REMOVE;
+}
+
+static void start_round(AppUI *ui)
+{
+    cancel_timers(ui);
+
+    if (!game_next_round(ui->game))
+        return;
+
+    reset_keyboard(ui);
+    build_tiles(ui);
+    scene_trigger(ui->scene, SCENE_EVENT_NEW_ROUND);
+    refresh(ui, EV_NEW_ROUND);
+}
+
+static void do_guess(AppUI *ui, gunichar key)
+{
+    if (!ui->game || game_get_state(ui->game) != GAME_PLAYING)
+        return;
+
+    gchar letter[8];
+    letter[g_unichar_to_utf8(key, letter)] = '\0';
+
+    GuessResult r = game_guess(ui->game, letter);
+
+    if (r == GUESS_INVALID)
+        return;
+
+    GtkWidget *button = g_hash_table_lookup(ui->keys,
+                                            GUINT_TO_POINTER(key));
+
+    if (r == GUESS_REPEAT) {
+        refresh(ui, EV_REPEAT);
+        return;
     }
 
-    g_list_free(children);
-}
+    if (button) {
+        set_class(button, r == GUESS_HIT ? "hit" : "miss", TRUE);
+        gtk_widget_set_sensitive(button, FALSE);
+    }
 
-static void add_letter_button(
-    AppUI *ui,
-    const gchar *letter,
-    gint position)
-{
-    GtkWidget *button =
-        gtk_button_new_with_label(letter);
+    GameState state = game_get_state(ui->game);
 
-    gtk_widget_set_size_request(
-        button,
-        42,
-        42
-    );
-
-    gtk_grid_attach(
-        GTK_GRID(ui->letters_grid),
-        button,
-        position % 9,
-        position / 9,
-        1,
-        1
-    );
-
-    g_signal_connect(
-        button,
-        "clicked",
-        G_CALLBACK(on_letter_clicked),
-        ui
-    );
-
-    gtk_widget_show(button);
-}
-
-static void create_letter_buttons(
-    AppUI *ui)
-{
-    clear_letter_buttons(ui);
-
-    gint position = 0;
-
-    if (ui->language == GAME_LANG_AR) {
-
-        for (guint i = 0;
-             i < G_N_ELEMENTS(arabic_letters);
-             i++) {
-
-            add_letter_button(
-                ui,
-                arabic_letters[i],
-                position++
-            );
-        }
-
-    } else if (ui->language == GAME_LANG_ES) {
-
-        const gchar *p =
-            spanish_letters;
-
-        while (*p) {
-
-            gunichar ch =
-                g_utf8_get_char(p);
-
-            gchar letter[8];
-
-            gint len =
-                g_unichar_to_utf8(
-                    ch,
-                    letter
-                );
-
-            letter[len] = '\0';
-
-            add_letter_button(
-                ui,
-                letter,
-                position++
-            );
-
-            p = g_utf8_next_char(p);
-        }
-
+    if (state == GAME_WON) {
+        scene_trigger(ui->scene, SCENE_EVENT_WIN);
+        refresh(ui, EV_WIN);
+        lock_keyboard(ui);
+        ui->advance_id = g_timeout_add(WIN_DELAY_MS, advance_timeout, ui);
+    } else if (state == GAME_LOST) {
+        scene_trigger(ui->scene, SCENE_EVENT_LOSE);
+        refresh(ui, EV_LOSE);
     } else {
-
-        for (gint i = 0;
-             english_letters[i] != '\0';
-             i++) {
-
-            gchar letter[2];
-
-            letter[0] =
-                english_letters[i];
-
-            letter[1] =
-                '\0';
-
-            add_letter_button(
-                ui,
-                letter,
-                position++
-            );
-        }
+        scene_trigger(ui->scene, r == GUESS_HIT ? SCENE_EVENT_HIT
+                                                : SCENE_EVENT_MISS);
+        refresh(ui, r == GUESS_HIT ? EV_HIT : EV_MISS);
     }
 }
 
 static void new_game(AppUI *ui)
 {
-    gchar *filename =
-        get_word_file(ui->language);
+    cancel_timers(ui);
 
-    if (!filename)
-        return;
-
-    g_message(
-        "Loading words from: %s",
-        filename
-    );
+    gchar *filename = get_word_file(ui->language);
 
     if (ui->game)
         game_free(ui->game);
 
-    ui->game =
-        game_new(ui->language);
+    ui->game = game_new(ui->language);
+    ui->game->best_score = ui->saved_best_score;
+    ui->game->best_streak = ui->saved_best_streak;
 
-    gboolean loaded =
-        game_load_words(
-            ui->game,
-            filename
-        );
+    gboolean loaded = game_load_words(ui->game, filename);
 
     g_free(filename);
 
-    create_letter_buttons(ui);
-
-    gtk_widget_set_sensitive(
-        ui->new_game_button,
-        TRUE
-    );
+    build_keyboard(ui);
+    apply_texts(ui);
 
     if (!loaded) {
-
-        gtk_label_set_text(
-            GTK_LABEL(ui->word_label),
-            "No words available"
-        );
-
-        gtk_label_set_text(
-            GTK_LABEL(ui->status_label),
-            "Please add words to the selected language file."
-        );
-
-        gtk_label_set_text(
-            GTK_LABEL(ui->attempts_label),
-            ""
-        );
-
-        gtk_label_set_text(
-            GTK_LABEL(ui->score_label),
-            "Score: 0 | Extra Attempts: 0"
-        );
-
-        gtk_widget_set_sensitive(
-            ui->buy_attempt_button,
-            FALSE
-        );
-
+        build_tiles(ui);
+        set_status(ui, T(ui)->no_words_detail, "status-bad");
+        gtk_widget_set_sensitive(ui->hint_button, FALSE);
+        gtk_widget_set_sensitive(ui->buy_button, FALSE);
+        lock_keyboard(ui);
         return;
     }
 
-    update_ui(ui);
+    build_tiles(ui);
+    scene_trigger(ui->scene, SCENE_EVENT_NEW_ROUND);
+    refresh(ui, EV_NEW_ROUND);
 }
 
-static void on_new_game_clicked(
-    GtkButton *button,
-    gpointer user_data)
+static void on_new_clicked(GtkButton *b, gpointer data)
 {
-    (void)button;
-
-    AppUI *ui = user_data;
-
-    new_game(ui);
+    (void)b;
+    new_game(data);
 }
 
-static void on_buy_attempt_clicked(
-    GtkButton *button,
-    gpointer user_data)
+static void on_next_clicked(GtkButton *b, gpointer data)
 {
-    (void)button;
+    (void)b;
+    start_round(data);
+}
 
-    AppUI *ui = user_data;
+static void on_hint_clicked(GtkButton *b, gpointer data)
+{
+    (void)b;
+    AppUI *ui = data;
+
+    gunichar key = game_hint(ui->game);
+
+    if (!key) {
+        refresh(ui, EV_NO_POINTS);
+        return;
+    }
+
+    GtkWidget *button = g_hash_table_lookup(ui->keys,
+                                            GUINT_TO_POINTER(key));
+
+    if (button) {
+        set_class(button, "hit", TRUE);
+        set_class(button, "hinted", TRUE);
+        gtk_widget_set_sensitive(button, FALSE);
+    }
+
+    scene_trigger(ui->scene, SCENE_EVENT_HIT);
+    refresh(ui, EV_HINT);
+}
+
+static void on_buy_clicked(GtkButton *b, gpointer data)
+{
+    (void)b;
+    AppUI *ui = data;
 
     if (game_buy_extra_attempt(ui->game))
-        update_ui(ui);
-}
-
-static void on_help_clicked(
-    GtkButton *button,
-    gpointer user_data)
-{
-    (void)button;
-
-    AppUI *ui = user_data;
-
-    show_help_dialog(
-        GTK_WINDOW(ui->window)
-    );
-}
-
-static void on_about_clicked(
-    GtkButton *button,
-    gpointer user_data)
-{
-    (void)button;
-
-    AppUI *ui = user_data;
-
-    show_about_dialog(
-        GTK_WINDOW(ui->window)
-    );
-}
-
-static void on_language_changed(
-    GtkComboBoxText *combo,
-    gpointer user_data)
-{
-    AppUI *ui = user_data;
-
-    gint active =
-        gtk_combo_box_get_active(
-            GTK_COMBO_BOX(combo)
-        );
-
-    if (active == 0)
-        ui->language = GAME_LANG_AR;
-    else if (active == 1)
-        ui->language = GAME_LANG_EN;
+        refresh(ui, EV_BUY);
     else
-        ui->language = GAME_LANG_ES;
+        refresh(ui, EV_NO_POINTS);
+}
 
-    set_language_direction(ui);
+static void on_help_clicked(GtkButton *b, gpointer data)
+{
+    (void)b;
+    AppUI *ui = data;
+
+    show_help_dialog(GTK_WINDOW(ui->window), ui->language);
+}
+
+static void on_about_clicked(GtkButton *b, gpointer data)
+{
+    (void)b;
+    AppUI *ui = data;
+
+    show_about_dialog(GTK_WINDOW(ui->window));
+}
+
+static void on_language_toggled(GtkToggleButton *b, gpointer data)
+{
+    AppUI *ui = data;
+
+    if (ui->building || !gtk_toggle_button_get_active(b))
+        return;
+
+    for (gint i = 0; i < 3; i++) {
+        if (GTK_WIDGET(b) == ui->lang_buttons[i])
+            ui->language = (GameLanguage)i;
+    }
+
+    gtk_widget_set_default_direction(
+        ui->language == GAME_LANG_AR ? GTK_TEXT_DIR_RTL
+                                     : GTK_TEXT_DIR_LTR);
     new_game(ui);
 }
 
-static void set_penguin_image(AppUI *ui)
+static gboolean on_key_press(GtkWidget *w, GdkEventKey *e, gpointer data)
 {
-    GError *error = NULL;
-    GdkPixbuf *pixbuf = NULL;
+    (void)w;
+    AppUI *ui = data;
 
-    if (g_file_test(
-            LOCAL_ICON_PATH,
-            G_FILE_TEST_IS_REGULAR)) {
+    if (!ui->game ||
+        (e->state & (GDK_CONTROL_MASK | GDK_MOD1_MASK)))
+        return FALSE;
 
-        pixbuf =
-            gdk_pixbuf_new_from_file_at_scale(
-                LOCAL_ICON_PATH,
-                220,
-                220,
-                TRUE,
-                &error
-            );
+    GameState state = game_get_state(ui->game);
 
-    } else if (g_file_test(
-                   INSTALLED_ICON_PATH,
-                   G_FILE_TEST_IS_REGULAR)) {
+    if (e->keyval == GDK_KEY_Return || e->keyval == GDK_KEY_KP_Enter ||
+        e->keyval == GDK_KEY_space) {
 
-        pixbuf =
-            gdk_pixbuf_new_from_file_at_scale(
-                INSTALLED_ICON_PATH,
-                220,
-                220,
-                TRUE,
-                &error
-            );
-    }
-
-    if (pixbuf) {
-
-        gtk_image_set_from_pixbuf(
-            GTK_IMAGE(ui->penguin_image),
-            pixbuf
-        );
-
-        g_object_unref(pixbuf);
-        return;
-    }
-
-    if (error) {
-
-        g_warning(
-            "Could not load game icon: %s",
-            error->message
-        );
-
-        g_error_free(error);
-    }
-
-    gtk_image_set_from_icon_name(
-        GTK_IMAGE(ui->penguin_image),
-        "helwan-words",
-        GTK_ICON_SIZE_DIALOG
-    );
-}
-
-static void update_penguin_position(
-    AppUI *ui)
-{
-    guint wrong =
-        game_get_wrong_guesses(ui->game);
-
-    gchar *markup = NULL;
-
-    if (wrong == 0) {
-
-        markup = g_strdup(
-            "🐧   🏁"
-        );
-
-    } else if (wrong == 1) {
-
-        markup = g_strdup(
-            "🐧  →  🏁"
-        );
-
-    } else if (wrong == 2) {
-
-        markup = g_strdup(
-            "🐧 →  →  🏁"
-        );
-
-    } else if (wrong == 3) {
-
-        markup = g_strdup(
-            "🐧 → →  →  🏁"
-        );
-
-    } else if (wrong == 4) {
-
-        markup = g_strdup(
-            "🐧 → → →  → 🏁"
-        );
-
-    } else if (wrong == 5) {
-
-        markup = g_strdup(
-            "🐧 → → → → → 🏁"
-        );
-
-    } else {
-
-        markup = g_strdup(
-            "🐧     ❌"
-        );
-    }
-
-    gtk_label_set_text(
-        GTK_LABEL(ui->status_label),
-        markup
-    );
-
-    g_free(markup);
-}
-
-static void update_ui(AppUI *ui)
-{
-    if (!ui || !ui->game)
-        return;
-
-    const gchar *display =
-        game_get_display_word(ui->game);
-
-    if (display) {
-
-        gtk_label_set_text(
-            GTK_LABEL(ui->word_label),
-            display
-        );
-    }
-
-    guint remaining =
-        game_get_remaining_guesses(
-            ui->game
-        );
-
-    gchar *attempts =
-        g_strdup_printf(
-            "Attempts remaining: %u",
-            remaining
-        );
-
-    gtk_label_set_text(
-        GTK_LABEL(ui->attempts_label),
-        attempts
-    );
-
-    g_free(attempts);
-
-    guint score =
-        game_get_score(ui->game);
-
-    guint extra_attempts =
-        game_get_extra_attempts(ui->game);
-
-    gchar *score_text =
-        g_strdup_printf(
-            "Score: %u | Extra Attempts: %u (Buy: 10 pts)",
-            score,
-            extra_attempts
-        );
-
-    gtk_label_set_text(
-        GTK_LABEL(ui->score_label),
-        score_text
-    );
-
-    g_free(score_text);
-
-    if (score >= 10 &&
-        game_get_state(ui->game) ==
-            GAME_PLAYING) {
-
-        gtk_widget_set_sensitive(
-            ui->buy_attempt_button,
-            TRUE
-        );
-
-    } else {
-
-        gtk_widget_set_sensitive(
-            ui->buy_attempt_button,
-            FALSE
-        );
-    }
-
-    GameState state =
-        game_get_state(ui->game);
-
-    if (state == GAME_WON) {
-
-        gtk_label_set_text(
-            GTK_LABEL(ui->status_label),
-            "🎉 Correct! Next word..."
-        );
-
-    } else if (state == GAME_LOST) {
-
-        gchar *message =
-            g_strdup_printf(
-                "Game over! Word: %s",
-                game_get_word(ui->game)
-            );
-
-        gtk_label_set_text(
-            GTK_LABEL(ui->status_label),
-            message
-        );
-
-        g_free(message);
-
-    } else {
-
-        update_penguin_position(ui);
-    }
-
-    if (state == GAME_LOST) {
-
-        GList *children =
-            gtk_container_get_children(
-                GTK_CONTAINER(ui->letters_grid)
-            );
-
-        for (GList *item = children;
-             item;
-             item = item->next) {
-
-            gtk_widget_set_sensitive(
-                GTK_WIDGET(item->data),
-                FALSE
-            );
+        if (state == GAME_LOST || state == GAME_WON) {
+            start_round(ui);
+            return TRUE;
         }
 
-        g_list_free(children);
+        return FALSE;
     }
+
+    gunichar ch = gdk_keyval_to_unicode(e->keyval);
+
+    if (ch == 0 || !g_unichar_isalpha(ch))
+        return FALSE;
+
+    gunichar key = game_canonical_char(ch);
+
+    if (key && g_hash_table_contains(ui->keys, GUINT_TO_POINTER(key))) {
+        do_guess(ui, key);
+        return TRUE;
+    }
+
+    return FALSE;
 }
 
-static GtkWidget *create_title(void)
+/* ------------------------------------------------------------------ */
+/* Layout                                                              */
+/* ------------------------------------------------------------------ */
+
+static GtkWidget *make_chip(AppUI *ui, gint index, const gchar *cls)
 {
-    GtkWidget *label =
-        gtk_label_new(NULL);
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
 
-    gtk_label_set_markup(
-        GTK_LABEL(label),
-        "<span size='xx-large' weight='bold'>Helwan Words</span>"
-    );
+    ui->chip_caption[index] = gtk_label_new("");
+    ui->chip_value[index] = gtk_label_new("0");
 
-    gtk_widget_set_halign(
-        label,
-        GTK_ALIGN_CENTER
-    );
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(box), "chip");
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(box), cls);
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(ui->chip_caption[index]),
+        "chip-caption");
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(ui->chip_value[index]),
+        "chip-value");
 
-    return label;
+    gtk_box_pack_start(GTK_BOX(box), ui->chip_value[index],
+                       FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), ui->chip_caption[index],
+                       FALSE, FALSE, 0);
+    gtk_widget_set_hexpand(box, TRUE);
+
+    return box;
 }
 
-static GtkWidget *create_language_combo(
-    AppUI *ui)
+static GtkWidget *make_header(AppUI *ui)
 {
-    GtkWidget *combo =
-        gtk_combo_box_text_new();
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    const gchar *logo_path = pick_path(LOCAL_LOGO_PATH,
+                                       INSTALLED_LOGO_PATH);
 
-    gtk_combo_box_text_append_text(
-        GTK_COMBO_BOX_TEXT(combo),
-        "العربية"
-    );
+    if (logo_path) {
+        GdkPixbuf *pb = gdk_pixbuf_new_from_file_at_scale(
+            logo_path, 46, 46, TRUE, NULL);
 
-    gtk_combo_box_text_append_text(
-        GTK_COMBO_BOX_TEXT(combo),
-        "English"
-    );
+        if (pb) {
+            GtkWidget *img = gtk_image_new_from_pixbuf(pb);
 
-    gtk_combo_box_text_append_text(
-        GTK_COMBO_BOX_TEXT(combo),
-        "Español"
-    );
+            g_object_unref(pb);
+            gtk_box_pack_start(GTK_BOX(row), img, FALSE, FALSE, 0);
+        }
+    }
 
-    gtk_combo_box_set_active(
-        GTK_COMBO_BOX(combo),
-        0
-    );
+    ui->title_label = gtk_label_new("");
+    gtk_widget_set_name(ui->title_label, "title");
+    gtk_box_pack_start(GTK_BOX(row), ui->title_label, FALSE, FALSE, 0);
 
-    g_signal_connect(
-        combo,
-        "changed",
-        G_CALLBACK(on_language_changed),
-        ui
-    );
+    /* language switch */
+    GtkWidget *langs = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    static const gchar *names[] = { "العربية", "English", "Español" };
+    GtkWidget *group = NULL;
 
-    return combo;
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(langs), "linked");
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(langs), "lang-switch");
+
+    for (gint i = 0; i < 3; i++) {
+        GtkWidget *b = group
+            ? gtk_radio_button_new_with_label_from_widget(
+                  GTK_RADIO_BUTTON(group), names[i])
+            : gtk_radio_button_new_with_label(NULL, names[i]);
+
+        if (!group)
+            group = b;
+
+        gtk_toggle_button_set_mode(GTK_TOGGLE_BUTTON(b), FALSE);
+        gtk_widget_set_can_focus(b, FALSE);
+        gtk_style_context_add_class(
+            gtk_widget_get_style_context(b), "lang");
+        gtk_box_pack_start(GTK_BOX(langs), b, FALSE, FALSE, 0);
+        ui->lang_buttons[i] = b;
+    }
+
+    gtk_toggle_button_set_active(
+        GTK_TOGGLE_BUTTON(ui->lang_buttons[ui->language]), TRUE);
+
+    for (gint i = 0; i < 3; i++)
+        g_signal_connect(ui->lang_buttons[i], "toggled",
+                         G_CALLBACK(on_language_toggled), ui);
+
+    GtkWidget *spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_hexpand(spacer, TRUE);
+    gtk_box_pack_start(GTK_BOX(row), spacer, TRUE, TRUE, 0);
+
+    ui->help_button = gtk_button_new_with_label("");
+    ui->about_button = gtk_button_new_with_label("");
+
+    for (gint i = 0; i < 2; i++) {
+        GtkWidget *b = i == 0 ? ui->help_button : ui->about_button;
+
+        gtk_widget_set_can_focus(b, FALSE);
+        gtk_style_context_add_class(
+            gtk_widget_get_style_context(b), "ghost");
+    }
+
+    g_signal_connect(ui->help_button, "clicked",
+                     G_CALLBACK(on_help_clicked), ui);
+    g_signal_connect(ui->about_button, "clicked",
+                     G_CALLBACK(on_about_clicked), ui);
+
+    gtk_box_pack_end(GTK_BOX(row), ui->about_button, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(row), ui->help_button, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(row), langs, FALSE, FALSE, 8);
+
+    return row;
 }
 
-static GtkWidget *create_main_layout(
-    AppUI *ui)
+static GtkWidget *make_action_button(AppUI *ui, GtkWidget **slot,
+                                     const gchar *cls, GCallback cb)
 {
-    GtkWidget *outer =
-        gtk_box_new(
-            GTK_ORIENTATION_VERTICAL,
-            8
-        );
+    GtkWidget *b = gtk_button_new_with_label("");
 
-    gtk_widget_set_margin_start(
-        outer,
-        20
-    );
+    *slot = b;
+    gtk_widget_set_can_focus(b, FALSE);
+    gtk_style_context_add_class(gtk_widget_get_style_context(b), "action");
+    gtk_style_context_add_class(gtk_widget_get_style_context(b), cls);
+    g_signal_connect(b, "clicked", cb, ui);
 
-    gtk_widget_set_margin_end(
-        outer,
-        20
-    );
+    return b;
+}
 
-    gtk_widget_set_margin_top(
-        outer,
-        15
-    );
+static GtkWidget *create_main_layout(AppUI *ui)
+{
+    GtkWidget *outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
 
-    gtk_widget_set_margin_bottom(
-        outer,
-        15
-    );
+    gtk_widget_set_margin_start(outer, 24);
+    gtk_widget_set_margin_end(outer, 24);
+    gtk_widget_set_margin_top(outer, 16);
+    gtk_widget_set_margin_bottom(outer, 18);
 
-    GtkWidget *title =
-        create_title();
+    gtk_box_pack_start(GTK_BOX(outer), make_header(ui), FALSE, FALSE, 0);
 
-    gtk_box_pack_start(
-        GTK_BOX(outer),
-        title,
-        FALSE,
-        FALSE,
-        0
-    );
+    GtkWidget *chips = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_box_set_homogeneous(GTK_BOX(chips), TRUE);
+    gtk_box_pack_start(GTK_BOX(chips), make_chip(ui, 0, "chip-score"),
+                       TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(chips), make_chip(ui, 1, "chip-streak"),
+                       TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(chips), make_chip(ui, 2, "chip-best"),
+                       TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(chips), make_chip(ui, 3, "chip-extra"),
+                       TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(outer), chips, FALSE, FALSE, 0);
 
-    GtkWidget *language =
-        create_language_combo(ui);
+    ui->scene = scene_new();
+    gtk_box_pack_start(GTK_BOX(outer), ui->scene, TRUE, TRUE, 0);
 
-    gtk_widget_set_halign(
-        language,
-        GTK_ALIGN_CENTER
-    );
+    ui->tiles_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(ui->tiles_box, GTK_ALIGN_CENTER);
+    gtk_widget_set_name(ui->tiles_box, "tiles");
+    gtk_box_pack_start(GTK_BOX(outer), ui->tiles_box, FALSE, FALSE, 4);
 
-    gtk_box_pack_start(
-        GTK_BOX(outer),
-        language,
-        FALSE,
-        FALSE,
-        0
-    );
+    ui->status_label = gtk_label_new("");
+    gtk_widget_set_name(ui->status_label, "status");
+    gtk_label_set_line_wrap(GTK_LABEL(ui->status_label), TRUE);
+    gtk_label_set_justify(GTK_LABEL(ui->status_label), GTK_JUSTIFY_CENTER);
+    gtk_box_pack_start(GTK_BOX(outer), ui->status_label, FALSE, FALSE, 0);
 
-    ui->language_combo =
-        language;
+    ui->keyboard = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(ui->keyboard), 7);
+    gtk_grid_set_column_spacing(GTK_GRID(ui->keyboard), 7);
+    gtk_grid_set_row_homogeneous(GTK_GRID(ui->keyboard), TRUE);
+    gtk_grid_set_column_homogeneous(GTK_GRID(ui->keyboard), TRUE);
+    gtk_widget_set_halign(ui->keyboard, GTK_ALIGN_CENTER);
+    gtk_widget_set_name(ui->keyboard, "keyboard");
+    gtk_box_pack_start(GTK_BOX(outer), ui->keyboard, FALSE, FALSE, 4);
 
-    ui->penguin_image =
-        gtk_image_new();
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_widget_set_halign(actions, GTK_ALIGN_CENTER);
 
-    gtk_widget_set_halign(
-        ui->penguin_image,
-        GTK_ALIGN_CENTER
-    );
+    gtk_box_pack_start(GTK_BOX(actions),
+        make_action_button(ui, &ui->hint_button, "hint",
+                           G_CALLBACK(on_hint_clicked)), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(actions),
+        make_action_button(ui, &ui->buy_button, "buy",
+                           G_CALLBACK(on_buy_clicked)), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(actions),
+        make_action_button(ui, &ui->new_button, "new",
+                           G_CALLBACK(on_new_clicked)), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(actions),
+        make_action_button(ui, &ui->next_button, "next",
+                           G_CALLBACK(on_next_clicked)), FALSE, FALSE, 0);
 
-    gtk_widget_set_size_request(
-        ui->penguin_image,
-        180,
-        180
-    );
-
-    gtk_box_pack_start(
-        GTK_BOX(outer),
-        ui->penguin_image,
-        FALSE,
-        FALSE,
-        0
-    );
-
-    GtkWidget *path_label =
-        gtk_label_new(
-            "🐧 → → → → → 🏁"
-        );
-
-    gtk_widget_set_halign(
-        path_label,
-        GTK_ALIGN_CENTER
-    );
-
-    gtk_box_pack_start(
-        GTK_BOX(outer),
-        path_label,
-        FALSE,
-        FALSE,
-        0
-    );
-
-    ui->status_label =
-        path_label;
-
-    ui->word_label =
-        gtk_label_new("_ _ _ _");
-
-    gtk_widget_set_name(
-        ui->word_label,
-        "word-label"
-    );
-
-    gtk_widget_set_halign(
-        ui->word_label,
-        GTK_ALIGN_CENTER
-    );
-
-    gtk_box_pack_start(
-        GTK_BOX(outer),
-        ui->word_label,
-        FALSE,
-        FALSE,
-        3
-    );
-
-    ui->score_label =
-        gtk_label_new(
-            "Score: 0 | Extra Attempts: 0 (Buy: 10 pts)"
-        );
-
-    gtk_widget_set_halign(
-        ui->score_label,
-        GTK_ALIGN_CENTER
-    );
-
-    gtk_box_pack_start(
-        GTK_BOX(outer),
-        ui->score_label,
-        FALSE,
-        FALSE,
-        0
-    );
-
-    ui->buy_attempt_button =
-        gtk_button_new_with_label(
-            "Buy Extra Attempt (+1)"
-        );
-
-    gtk_widget_set_halign(
-        ui->buy_attempt_button,
-        GTK_ALIGN_CENTER
-    );
-
-    gtk_widget_set_size_request(
-        ui->buy_attempt_button,
-        210,
-        32
-    );
-
-    gtk_widget_set_sensitive(
-        ui->buy_attempt_button,
-        FALSE
-    );
-
-    gtk_box_pack_start(
-        GTK_BOX(outer),
-        ui->buy_attempt_button,
-        FALSE,
-        FALSE,
-        0
-    );
-
-    g_signal_connect(
-        ui->buy_attempt_button,
-        "clicked",
-        G_CALLBACK(on_buy_attempt_clicked),
-        ui
-    );
-
-    ui->attempts_label =
-        gtk_label_new("");
-
-    gtk_widget_set_halign(
-        ui->attempts_label,
-        GTK_ALIGN_CENTER
-    );
-
-    gtk_box_pack_start(
-        GTK_BOX(outer),
-        ui->attempts_label,
-        FALSE,
-        FALSE,
-        0
-    );
-
-    ui->letters_grid =
-        gtk_grid_new();
-
-    gtk_grid_set_row_spacing(
-        GTK_GRID(ui->letters_grid),
-        4
-    );
-
-    gtk_grid_set_column_spacing(
-        GTK_GRID(ui->letters_grid),
-        4
-    );
-
-    gtk_widget_set_halign(
-        ui->letters_grid,
-        GTK_ALIGN_CENTER
-    );
-
-    gtk_box_pack_start(
-        GTK_BOX(outer),
-        ui->letters_grid,
-        FALSE,
-        FALSE,
-        2
-    );
-
-    GtkWidget *bottom_box =
-        gtk_box_new(
-            GTK_ORIENTATION_HORIZONTAL,
-            10
-        );
-
-    gtk_widget_set_halign(
-        bottom_box,
-        GTK_ALIGN_CENTER
-    );
-
-    ui->help_button =
-        gtk_button_new_with_label("Help");
-
-    gtk_widget_set_size_request(
-        ui->help_button,
-        90,
-        35
-    );
-
-    gtk_box_pack_start(
-        GTK_BOX(bottom_box),
-        ui->help_button,
-        FALSE,
-        FALSE,
-        0
-    );
-
-    g_signal_connect(
-        ui->help_button,
-        "clicked",
-        G_CALLBACK(on_help_clicked),
-        ui
-    );
-
-    ui->new_game_button =
-        gtk_button_new_with_label("New Game");
-
-    gtk_widget_set_size_request(
-        ui->new_game_button,
-        130,
-        35
-    );
-
-    gtk_box_pack_start(
-        GTK_BOX(bottom_box),
-        ui->new_game_button,
-        FALSE,
-        FALSE,
-        0
-    );
-
-    g_signal_connect(
-        ui->new_game_button,
-        "clicked",
-        G_CALLBACK(on_new_game_clicked),
-        ui
-    );
-
-    ui->about_button =
-        gtk_button_new_with_label("About");
-
-    gtk_widget_set_size_request(
-        ui->about_button,
-        90,
-        35
-    );
-
-    gtk_box_pack_start(
-        GTK_BOX(bottom_box),
-        ui->about_button,
-        FALSE,
-        FALSE,
-        0
-    );
-
-    g_signal_connect(
-        ui->about_button,
-        "clicked",
-        G_CALLBACK(on_about_clicked),
-        ui
-    );
-
-    gtk_box_pack_start(
-        GTK_BOX(outer),
-        bottom_box,
-        FALSE,
-        FALSE,
-        5
-    );
+    gtk_box_pack_start(GTK_BOX(outer), actions, FALSE, FALSE, 0);
 
     return outer;
 }
 
-static void on_window_destroy(
-    GtkWidget *widget,
-    gpointer user_data)
+static void on_window_destroy(GtkWidget *w, gpointer data)
 {
-    (void)widget;
+    (void)w;
+    AppUI *ui = data;
 
-    AppUI *ui = user_data;
+    cancel_timers(ui);
 
     if (ui->game)
         game_free(ui->game);
 
+    g_ptr_array_free(ui->tiles, TRUE);
+    g_array_free(ui->shown, TRUE);
+    g_hash_table_destroy(ui->keys);
     g_free(ui);
 }
 
 void ui_create(GtkApplication *app)
 {
-    AppUI *ui =
-        g_new0(AppUI, 1);
+    AppUI *ui = g_new0(AppUI, 1);
 
-    ui->language =
-        GAME_LANG_AR;
+    ui->language = GAME_LANG_AR;
+    ui->tiles = g_ptr_array_new();
+    ui->shown = g_array_new(FALSE, TRUE, sizeof(guint8));
+    ui->keys = g_hash_table_new(g_direct_hash, g_direct_equal);
+    ui->building = TRUE;
 
-    ui->window =
-        gtk_application_window_new(app);
-
-    gtk_window_set_title(
-        GTK_WINDOW(ui->window),
-        "Helwan Words"
-    );
-
-    /*
-     * Load the icon from the local source tree
-     * during development, or from /usr/share
-     * after installation.
-     */
-    set_window_icon(ui);
-
-    gtk_window_set_default_size(
-        GTK_WINDOW(ui->window),
-        760,
-        850
-    );
-
-    gtk_window_set_resizable(
-        GTK_WINDOW(ui->window),
-        TRUE
-    );
-
-    /*
-     * Load CSS before showing the window.
-     */
+    load_stats(ui);
     load_css();
 
-    GtkWidget *layout =
-        create_main_layout(ui);
+    gtk_widget_set_default_direction(GTK_TEXT_DIR_RTL);
 
-    gtk_container_add(
-        GTK_CONTAINER(ui->window),
-        layout
-    );
+    ui->window = gtk_application_window_new(app);
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(ui->window), "app");
 
-    set_penguin_image(ui);
+    const gchar *icon = pick_path(LOCAL_ICON_PATH, INSTALLED_ICON_PATH);
 
-    g_signal_connect(
-        ui->window,
-        "destroy",
-        G_CALLBACK(on_window_destroy),
-        ui
-    );
+    if (icon)
+        gtk_window_set_icon_from_file(GTK_WINDOW(ui->window), icon, NULL);
+
+    gtk_window_set_default_size(GTK_WINDOW(ui->window), 720, 840);
+    gtk_window_set_resizable(GTK_WINDOW(ui->window), TRUE);
+
+    gtk_container_add(GTK_CONTAINER(ui->window), create_main_layout(ui));
+
+    g_signal_connect(ui->window, "destroy",
+                     G_CALLBACK(on_window_destroy), ui);
+    g_signal_connect(ui->window, "key-press-event",
+                     G_CALLBACK(on_key_press), ui);
+
+    ui->building = FALSE;
 
     gtk_widget_show_all(ui->window);
-
-    set_language_direction(ui);
     new_game(ui);
+    gtk_widget_set_visible(ui->next_button, FALSE);
 }
